@@ -328,6 +328,9 @@ function updateCartUIForRole() {
   const comm = isCommerciale();
   const cartForm = document.querySelector('.cart-form');
   if (!cartForm) return;
+  let addressButton=document.getElementById('btnAddressBook');
+  if(!addressButton){addressButton=operationButton('Rubrica destinatari',openAddressBook);addressButton.id='btnAddressBook';cartForm.prepend(addressButton);}
+  addressButton.hidden=!(isAdmin()||isCommerciale());
 
   // Elements that belong to the admin/normal shipment form
   const adminEls = [
@@ -983,6 +986,105 @@ function validateAndNormalize(obj) {
   }
 }
 
+function makeOperationsDialog(title) {
+  const d = document.createElement('dialog'); d.className = 'dlg operations-dialog';
+  const body = document.createElement('div'); body.className = 'dlgBody wide';
+  const h = document.createElement('div'); h.className = 'dlgTitle'; h.textContent = title;
+  const close = document.createElement('button'); close.type='button'; close.className='btn ghost'; close.textContent='Chiudi';
+  close.onclick=()=>d.close(); body.append(h); d.append(body); document.body.append(d);
+  d.addEventListener('close',()=>d.remove(),{once:true});
+  return {d,body,close};
+}
+function operationField(parent,label,value='',required=false) {
+  const wrap=document.createElement('label'); wrap.className='row';
+  const caption=document.createElement('span'); caption.textContent=label;
+  const input=document.createElement('input'); input.value=value; input.required=required; input.maxLength=1000;
+  wrap.append(caption,input); parent.append(wrap); return input;
+}
+function operationButton(label,action) {
+  const button=document.createElement('button'); button.type='button'; button.className='btn ghost';
+  button.textContent=label; button.addEventListener('click',action); return button;
+}
+async function openAddressBook() {
+  if (!isAdmin() && !isCommerciale()) return;
+  const {data,error}=await supabaseClient.from('sampling_addresses').select('*').order('label');
+  if(error){await showAlert(error.message);return;}
+  const {d,body,close}=makeOperationsDialog('Rubrica clienti e destinatari');
+  const search=operationField(body,'Cerca cliente o indirizzo');
+  const list=document.createElement('div'); list.className='operations-list'; body.append(list);
+  const fields=[['label','Nome indirizzo'],['company','Cliente / azienda'],['contact','Destinatario'],['address','Via e numero civico'],['city','Città'],['postal_code','CAP'],['country','Paese'],['phone','Telefono']];
+  const form=document.createElement('form'); form.className='operations-form'; body.append(form);
+  let editing=null; const inputs={};
+  for(const [key,label] of fields) inputs[key]=operationField(form,label,'',['label','company','address'].includes(key));
+  const save=document.createElement('button');save.type='submit';save.className='btn primary';save.textContent='Salva indirizzo';form.append(save);
+  const reset=operationButton('Nuovo indirizzo',()=>{editing=null;form.reset();});body.append(reset,close);
+  function paint(){
+    list.replaceChildren();const q=search.value.toLowerCase();
+    for(const a of data.filter(a=>[a.label,a.company,a.address,a.city,a.country,a.contact].join(' ').toLowerCase().includes(q))){
+      const row=document.createElement('div');row.className='operations-list-row';
+      const text=document.createElement('div');text.textContent=[a.label,a.company,a.address,a.postal_code,a.city,a.country].filter(Boolean).join(' · ');
+      const use=operationButton('Usa',()=>{
+        const set=(id,v)=>{const el=document.getElementById(id);if(el)el.value=v||'';};
+        if(isCommerciale()){
+          const no=document.getElementById('commNoAddress');if(no?.checked){no.checked=false;no.dispatchEvent(new Event('change'));}
+          set('commReference',a.company);set('commAddress',[a.address,a.postal_code,a.city,a.country,a.contact,a.phone].filter(Boolean).join(', '));set('commDestination',[a.city,a.country].filter(Boolean).join(', '));
+        }else{
+          set('cartRecipient',a.contact||a.company);set('cartDestination',[a.city,a.country].filter(Boolean).join(', '));
+          set('cartNotes',[a.company,a.address,a.postal_code,a.city,a.country,a.phone].filter(Boolean).join(', '));
+        }
+        d.close();
+      });
+      const edit=operationButton('Modifica',()=>{editing=a.id;for(const [key] of fields)inputs[key].value=a[key]||'';});
+      row.append(text,use,edit);list.append(row);
+    }
+    if(!list.children.length)list.textContent='Nessun indirizzo trovato.';
+  }
+  search.addEventListener('input',paint);paint();
+  form.addEventListener('submit',async e=>{
+    e.preventDefault();save.disabled=true;
+    try{
+      const payload=Object.fromEntries(fields.map(([key])=>[key,inputs[key].value.trim()]));
+      if(!payload.label||!payload.company||!payload.address)throw new Error('Compila nome, cliente e indirizzo.');
+      const query=editing?supabaseClient.from('sampling_addresses').update(payload).eq('id',editing):supabaseClient.from('sampling_addresses').insert(payload);
+      const {error}=await query.select('id').single();if(error)throw error;
+      d.close();await openAddressBook();
+    }catch(error){await showAlert('Salvataggio non riuscito: '+error.message);}finally{save.disabled=false;}
+  });
+  d.showModal();
+}
+async function openTrackingEditor(shipmentId) {
+  if(!isAdmin())return;
+  const {data,error}=await supabaseClient.from('sampling_tracking').select('*').eq('shipment_id',shipmentId).maybeSingle();
+  if(error){await showAlert(error.message);return;}
+  const {d,body,close}=makeOperationsDialog('Tracking spedizione');
+  const form=document.createElement('form');form.className='operations-form';body.append(form);
+  const choose=(label,values,current)=>{
+    const wrap=document.createElement('label');wrap.className='row';const span=document.createElement('span');span.textContent=label;
+    const select=document.createElement('select');for(const [v,t] of values){const o=document.createElement('option');o.value=v;o.textContent=t;select.append(o);}select.value=current||values[0][0];wrap.append(span,select);form.append(wrap);return select;
+  };
+  const carrier=choose('Corriere',[['DHL','DHL'],['UPS','UPS'],['FedEx','FedEx'],['Other','Altro']],data?.carrier);
+  const number=operationField(form,'Numero tracking',data?.tracking_number||'',true);number.maxLength=100;
+  const status=choose('Stato (aggiornamento manuale)',[['registered','Registrata'],['shipped','Spedita'],['delivered','Consegnata'],['exception','Problema di consegna']],data?.status);
+  const save=document.createElement('button');save.type='submit';save.className='btn primary';save.textContent='Salva tracking';form.append(save);
+  const links={DHL:'https://www.dhl.com/global-en/home/tracking.html?tracking-id=',UPS:'https://www.ups.com/track?tracknum=',FedEx:'https://www.fedex.com/fedextrack/?trknbr='};
+  body.append(operationButton('Apri sito corriere',()=>{if(number.value.trim()&&links[carrier.value])window.open(links[carrier.value]+encodeURIComponent(number.value.trim()),'_blank','noopener,noreferrer');else showAlert('Inserisci un tracking e seleziona un corriere supportato.');}),close);
+  form.onsubmit=async e=>{e.preventDefault();save.disabled=true;try{
+    if(!number.value.trim())throw new Error('Numero tracking obbligatorio.');
+    const {error}=await supabaseClient.from('sampling_tracking').upsert({shipment_id:shipmentId,carrier:carrier.value,tracking_number:number.value.trim(),status:status.value,updated_at:new Date().toISOString()});
+    if(error)throw error;d.close();await showAlert('Tracking salvato.');
+  }catch(error){await showAlert(error.message);}finally{save.disabled=false;}};
+  d.showModal();
+}
+function exportOperationsReport(){
+  if(!isAdmin()||!state||!window.XLSX)return;
+  const wb=XLSX.utils.book_new();
+  const products=(state.products||[]).map(p=>({Prodotto:p.name,Codici:(p.codes||[]).join(', '),Disponibili:normalizeLots(p.lots).filter(l=>!l.ordered&&(l.expiry==='__unknown__'||l.expiry>=todayISO())).reduce((n,l)=>n+l.qty,0),Ordinati:normalizeLots(p.lots).filter(l=>l.ordered).reduce((n,l)=>n+l.qty,0),Posizione:p.position||'',Discontinued:!!p.discontinued}));
+  const lots=(state.products||[]).flatMap(p=>normalizeLots(p.lots).map(l=>({Prodotto:p.name,Scadenza:l.expiry,Quantita:l.qty,Ordinato:l.ordered,Stato:l.ordered?'Ordinato':lotStatus(l.expiry)})));
+  const shipments=normalizeShipmentRecords(state.shipments).flatMap(s=>s.items.map(i=>({Data:s.date,Campionatura:s.campionatura,Destinazione:s.destination,Destinatario:s.recipient,Prodotto:i.productName,Unita:i.unitsQty,Lotto:i.lotExpiry})));
+  for(const [name,rows] of [['Prodotti',products],['Lotti',lots],['Spedizioni',shipments]])XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),name);
+  XLSX.writeFile(wb,'Campionature_report_'+todayISO()+'.xlsx');
+}
+
 function renderOperationalDashboard() {
   let panel = document.getElementById('operationalDashboard');
   if (!panel) {
@@ -1025,6 +1127,7 @@ function renderOperationalDashboard() {
   const label = document.createElement('span'); label.textContent='Richieste commerciali';
   const value = document.createElement('strong'); value.textContent='Apri';
   requests.append(label,value); requests.addEventListener('click',openCommRequestsDlg); grid.append(requests);
+  grid.append(operationButton('Rubrica clienti',openAddressBook),operationButton('Report Excel',exportOperationsReport));
 }
 
 function render() {
@@ -2080,11 +2183,13 @@ function renderShipmentHistory() {
         <td class="shipDel">
           <div class="shipRowActions">
             <button class="btn small ghost" type="button" data-act="pdf">📄 PDF</button>
+            ${isAdmin() ? '<button class="btn small ghost" type="button" data-act="tracking">Tracking</button>' : ''}
             <button class="btn small ghost" type="button" data-act="edit">✏ Edit</button>
             ${isAdmin() ? '<button class="btn small ghost danger" type="button" data-act="del">🗑 Del</button>' : ''}
           </div>
         </td>`;
       tr.querySelector('[data-act="pdf"]')?.addEventListener('click', () => exportShipmentFromHistory(s.id, 'pdf'));
+      tr.querySelector('[data-act="tracking"]')?.addEventListener('click',()=>openTrackingEditor(s.id));
       tr.querySelector('[data-act="edit"]')?.addEventListener('click', async () => {
         els.shipHistDlg?.close();
         await new Promise(r => setTimeout(r, 80));
