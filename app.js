@@ -149,6 +149,9 @@ const SUPABASE_ANON_KEY = window.SUPABASE_ANON_KEY;
 const CATALOGUE_ROW_ID = "main";
 
 let supabaseClient = null;
+let catalogueRevision = null;
+let catalogueSaveQueue = Promise.resolve();
+let catalogueEditVersion = 0;
 
 const PORTAL_SESSION_KEY = "portal_session_v1";
 let portalSession = null;
@@ -316,6 +319,7 @@ async function loadCatalogueOnline() {
   const obj = data?.data || {};
   validateAndNormalize(obj);
   state = obj;
+  catalogueRevision = data.updated_at;
   loadedFileName = "online:supabase/catalogue/main";
   setEnabled(true);
   setDirty(false);
@@ -647,15 +651,39 @@ async function clearCommCart() {
 }
 
 
+// Serialize saves and compare the last loaded database revision before writing.
+function persistCatalogue() {
+  const operation = catalogueSaveQueue.then(async () => {
+    if (!isAdmin() || !supabaseClient || !state || !catalogueRevision)
+      throw new Error("Online admin session and loaded catalogue required.");
+    const version = catalogueEditVersion;
+    const payload = JSON.parse(JSON.stringify(state));
+    payload._dirty = false;
+    const timestamp = new Date().toISOString();
+    const { data, error } = await supabaseClient.from("catalogue")
+      .update({ data: payload, updated_at: timestamp })
+      .eq("id", CATALOGUE_ROW_ID).eq("updated_at", catalogueRevision)
+      .select("updated_at").maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error("Catalogue changed on another device. Your changes remain unsaved; export a backup before reloading.");
+    catalogueRevision = data.updated_at;
+    if (version === catalogueEditVersion) setDirty(false);
+  });
+  catalogueSaveQueue = operation.catch(() => {});
+  return operation;
+}
+function showSaveFailure(error) {
+  if (state) state._dirty = true;
+  if (els.fileNote) els.fileNote.textContent = "⚠ Unsaved: " + error.message;
+}
 async function portalSaveCatalogue() {
-  if (!isAdmin()) { await showAlert("Admin login required to save."); return; }
-  if (!supabaseClient) { await showAlert("Supabase not configured yet."); return; }
-  const { error } = await supabaseClient
-    .from("catalogue")
-    .upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: "id" });
-  if (error) { await showAlert("Save failed: " + error.message); return; }
-  setDirty(false);
-  await showAlert("Saved online ✅");
+  try {
+    await persistCatalogue();
+    await showAlert("Saved online ✅");
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -947,21 +975,15 @@ function requestSupabaseAutosave() {
   if (!supabaseClient || !isAdmin() || !state) return;
   if (supabaseAutosaveTimer) clearTimeout(supabaseAutosaveTimer);
   supabaseAutosaveTimer = setTimeout(async () => {
-    try {
-      const { error } = await supabaseClient
-        .from("catalogue")
-        .upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: "id" });
-      if (!error) {
-        state._dirty = false;
-        if (els.fileNote) els.fileNote.textContent = (loadedFileName ? `📂 ${loadedFileName}` : "Loaded.") + " • ✓ Saved";
-      }
-    } catch(e) { console.warn("Autosave failed:", e); }
+    try { await persistCatalogue(); }
+    catch (error) { showSaveFailure(error); }
   }, 800);
 }
 
 function setDirty(isDirty) {
   if (!state) return;
   state._dirty = !!isDirty;
+  if (isDirty) catalogueEditVersion++;
   if (els.fileNote) {
     els.fileNote.textContent =
       (loadedFileName ? `📂 ${loadedFileName}` : "Loaded.")
@@ -2315,10 +2337,14 @@ async function confirmCommRequest(requestId) {
   render();
   // Persist to Supabase
   try {
-    if (supabaseClient) {
-      await supabaseClient.from('catalogue').upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-    }
-  } catch(e) { console.warn('Supabase save failed:', e); }
+    catalogueEditVersion++;
+    await persistCatalogue();
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+    renderCommRequests();
+    return;
+  }
 
   await showAlert(`✅ Richiesta N°${r.requestNumber} confermata!\nLo stock è stato scalato.`);
   renderCommRequests();
@@ -2334,10 +2360,14 @@ async function deleteCommRequest(requestId) {
   state.commercialeRequests = state.commercialeRequests.filter(x => x.id !== requestId);
 
   try {
-    if (supabaseClient) {
-      await supabaseClient.from('catalogue').upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-    }
-  } catch(e) { console.warn('Supabase save failed:', e); }
+    catalogueEditVersion++;
+    await persistCatalogue();
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+    renderCommRequests();
+    return;
+  }
 
   renderCommRequests();
 }
@@ -2674,7 +2704,7 @@ async function copyPickedImageToMedia(file) {
 /* ===================== BOOTSTRAP ===================== */
 (async function bootstrap() {
   document.addEventListener("DOMContentLoaded", () => {
-    initSupabase(); wire();
+    wire();
   });
   await initSupabase();
   portalSession = loadPortalSession();
