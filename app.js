@@ -456,12 +456,14 @@ async function sendSamplingRequest() {
   if (!reference) { await showAlert("Il campo Riferimento è obbligatorio."); document.getElementById('commReference')?.focus(); return; }
   if (!noAddress && !address) { await showAlert("Il campo Indirizzo è obbligatorio. Se non hai un indirizzo, spunta 'Non ho un indirizzo'."); document.getElementById('commAddress')?.focus(); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { await showAlert("Inserisci un indirizzo email valido."); document.getElementById('commEmail')?.focus(); return; }
+  const missingCustom = shipmentCart.find(item => isCustomRequestProduct(state.products.find(p=>p.id===item.productId)) && !customRequestText(item));
+  if (missingCustom) { await showAlert("Inserisci la descrizione per ogni Custom Request."); document.getElementById("custom-request-"+missingCustom.id)?.focus(); return; }
   // Email and PDF are optional side effects of a persisted request.
 
   const requestRecord = {
     name, email, reference, destination, address, notes, deliveryDate: delivDate,
     items: shipmentCart.map(item => ({
-      productId: item.productId, productName: item.productName, qty: item.qty, unitMode: item.unitMode
+      productId: item.productId, productName: item.productName, qty: item.qty, unitMode: item.unitMode, customRequest: customRequestText(item)
     }))
   };
   const submitButton = document.getElementById('btnSendSamplingRequest');
@@ -541,6 +543,7 @@ async function sendSamplingRequest() {
     doc.text(String(item.qty), 150, y + 1);
     doc.text(item.unitMode === 'ct' ? 'CT' : 'unità', 172, y + 1);
     y += 8;
+    y = writeCustomRequestPDF(doc,item,y);
   });
 
   pdfFileName = `campionatura_N${requestNumber}_${name.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
@@ -550,7 +553,7 @@ async function sendSamplingRequest() {
 
   // ---- Testo email ----
   const productList = submittedItems.map((it, i) =>
-    `  ${i + 1}. ${it.productName} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`
+    `  ${i + 1}. ${requestItemLabel(it)} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`
   ).join('\n');
   const emailBody = [
     `${name} ha inviato una richiesta di campionatura (N°${requestNumber}).`,
@@ -1849,9 +1852,32 @@ async function onShipSubmit(e) {
 /* =================== SHIPMENT CART =================== */
 function getLotKey(expiry) { return String(expiry || "__unknown__"); }
 
+function isCustomRequestProduct(p) { return p?.id === 'prod_9291561588c448_19cf5ae0c5b' || String(p?.name || '').trim().toLowerCase() === 'custom request'; }
+function customRequestText(item) { return String(item?.customRequest || '').trim().slice(0,2000); }
+function writeCustomRequestPDF(doc,item,y) {
+  const description = customRequestText(item);
+  if (!description) return y;
+  doc.setFontSize(9);
+  for (const line of doc.splitTextToSize('Richiesta: '+description,165)) {
+    if (y > 275) { doc.addPage(); y=16; }
+    doc.text(line,24,y+1); y+=5;
+  }
+  doc.setFontSize(10);
+  return y+3;
+}
+function requestItemLabel(item) { return item.productName + (customRequestText(item) ? ' — ' + customRequestText(item) : ''); }
 async function addProductToShipmentCart(productId) {
   const p = state.products.find(x => x.id === productId);
   if (!p) return;
+  if (isCustomRequestProduct(p)) {
+    const lot = sortedRealLotsForShipping(p).find(l => l.qty > 0);
+    if (!lot && !isCommerciale()) { await showAlert("No available stock lots for this product."); return; }
+    const id = uid("cart");
+    shipmentCart.push({id,productId:p.id,productName:p.name,lotExpiry:lot?.expiry || "__backorder__",unitMode:"units",qty:1,isBackorder:!lot,customRequest:""});
+    renderShipmentCart();
+    document.getElementById("custom-request-"+id)?.focus();
+    return;
+  }
 
   // Commerciale: allow backorder if out of stock (but not discontinued - handled by mod 5)
   if (isCommerciale()) {
@@ -1986,6 +2012,20 @@ function renderShipmentCart() {
         </div>
       </div>`;
 
+    if (isCustomRequestProduct(p)) {
+      const field = document.createElement('label');
+      field.className = 'row custom-request-field';
+      const label = document.createElement('span');
+      label.textContent = 'Descrizione richiesta *';
+      const input = document.createElement('textarea');
+      input.id = 'custom-request-' + item.id;
+      input.rows = 3; input.maxLength = 2000; input.required = true;
+      input.placeholder = 'Descrivi cosa ti serve (prodotto, formato, quantità, dettagli...)';
+      input.value = customRequestText(item);
+      input.addEventListener('input', () => { item.customRequest = input.value; });
+      field.append(label,input);
+      row.querySelector('.shipmentCartMain').append(field);
+    }
     const lotSel = row.querySelector('[data-cart-act="lot"]');
     const modeSel = row.querySelector('[data-cart-act="mode"]');
     const qtyInp = row.querySelector('[data-cart-act="qty"]');
@@ -2068,8 +2108,9 @@ function buildShipmentDraftFromCart(requireValidation = true) {
   const items = []; const errors = [];
   for (const item of shipmentCart) {
     const p = state.products.find(x => x.id === item.productId); if (!p) continue;
+    if (requireValidation && isCustomRequestProduct(p) && !customRequestText(item)) errors.push("Custom Request: inserire la descrizione.");
     if (item.isBackorder) {
-      items.push({ productId: p.id, productName: p.name, lotExpiry: '__backorder__',
+      items.push({ productId: p.id, productName: p.name, customRequest: customRequestText(item), lotExpiry: '__backorder__',
         unitMode: 'units', qty: Math.max(1, Math.trunc(Number(item.qty) || 1)),
         unitsQty: Math.max(1, Math.trunc(Number(item.qty) || 1)),
         customsCode: p.customsCode || '', unitWeightKg: Number(p.unitWeightKg || 0) || 0,
@@ -2085,7 +2126,7 @@ function buildShipmentDraftFromCart(requireValidation = true) {
       if (item.unitMode === "ct" && (!p.ctSize || p.ctSize <= 0)) errors.push(`${p.name}: CT size missing.`);
     }
     items.push({
-      productId: p.id, productName: p.name, lotExpiry: item.lotExpiry,
+      productId: p.id, productName: p.name, customRequest: customRequestText(item), lotExpiry: item.lotExpiry,
       unitMode: item.unitMode === "ct" ? "ct" : "units",
       qty: Math.max(1, Math.trunc(Number(item.qty) || 1)), unitsQty: requestedUnits,
       customsCode: p.customsCode || "", unitWeightKg: Number(p.unitWeightKg || 0) || 0
@@ -2157,7 +2198,7 @@ function normalizeShipmentRecords(rows) {
   const arr = Array.isArray(rows) ? rows : [];
   return arr.map(s => {
     const items = Array.isArray(s.items) && s.items.length
-      ? s.items.map(it => ({ productId: it.productId || s.productId || "", productName: it.productName || s.productName || "", lotExpiry: it.lotExpiry || "__unknown__", unitMode: it.unitMode === "ct" ? "ct" : "units", qty: Math.max(1, Math.trunc(Number(it.qty) || Number(s.qty) || 1)), unitsQty: Math.max(1, Math.trunc(Number(it.unitsQty) || Number(it.qty) || Number(s.qty) || 1)) }))
+      ? s.items.map(it => ({ productId: it.productId || s.productId || "", productName: it.productName || s.productName || "", customRequest: customRequestText(it), lotExpiry: it.lotExpiry || "__unknown__", unitMode: it.unitMode === "ct" ? "ct" : "units", qty: Math.max(1, Math.trunc(Number(it.qty) || Number(s.qty) || 1)), unitsQty: Math.max(1, Math.trunc(Number(it.unitsQty) || Number(it.qty) || Number(s.qty) || 1)) }))
       : [{ productId: s.productId || "", productName: s.productName || "", lotExpiry: s.lotExpiry || "__unknown__", unitMode: s.unitMode === "ct" ? "ct" : "units", qty: Math.max(1, Math.trunc(Number(s.qty) || 1)), unitsQty: Math.max(1, Math.trunc(Number(s.unitsQty) || Number(s.qty) || 1)) }];
     return { id: s.id || uid("ship"), date: s.date || todayISO(), destination: s.destination || "", recipient: s.recipient || "", reference: s.reference || "", notes: s.notes || "", campionatura: s.campionatura || "", extraUE: !!s.extraUE, createdAt: s.createdAt || new Date().toISOString(), items };
   });
@@ -2167,7 +2208,7 @@ function shipmentItemsText(s) {
   return (Array.isArray(s.items) ? s.items : []).map(it => {
     const lotTxt = formatDateDMY(it.lotExpiry || "__unknown__");
     const modeTxt = it.unitMode === "ct" ? `${it.qty} CT` : `${it.qty} u`;
-    return `${it.productName} • ${modeTxt} • Lot ${lotTxt}`;
+    return `${requestItemLabel(it)} • ${modeTxt} • Lot ${lotTxt}`;
   }).join(" | ");
 }
 
@@ -2260,7 +2301,7 @@ function renderCommRequests() {
 
   for (const r of rows) {
     const date = r.createdAt ? new Date(r.createdAt).toLocaleDateString('it-IT') : '—';
-    const products = (r.items || []).map(it => `${it.productName} ×${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'u.'}`).join(', ');
+    const products = (r.items || []).map(it => `${requestItemLabel(it)} ×${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'u.'}`).join(', ');
     const isConfirmed = r.status === 'confirmed';
     const statusBadge = r.status === 'cancelled' ? '<span>Annullata</span>' : isConfirmed
       ? `<span style="background:#d4edda;color:#155724;border:1px solid #c3e6cb;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700">✅ Confermata</span>`
@@ -2306,7 +2347,7 @@ function renderCommRequests() {
 
     // Email precompilata al commerciale
     tr.querySelector('[data-act="email"]').addEventListener('click', () => {
-      const productList = (r.items || []).map((it, i) => `  ${i+1}. ${it.productName} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`).join('\n');
+      const productList = (r.items || []).map((it, i) => `  ${i+1}. ${requestItemLabel(it)} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`).join('\n');
       const subject = encodeURIComponent(`Re: Richiesta campionatura N°${r.requestNumber || ''} — ${r.reference || ''}`);
       const body = encodeURIComponent(
         `Gentile ${r.name || ''},\n\n` +
@@ -2353,7 +2394,7 @@ async function confirmCommRequest(requestId) {
   if (!r) return;
   if (r.status === 'confirmed') { await showAlert('Richiesta già confermata.'); return; }
 
-  const productList = (r.items || []).map(it => `${it.productName} ×${it.qty}`).join(', ');
+  const productList = (r.items || []).map(it => `${requestItemLabel(it)} ×${it.qty}`).join(', ');
   if (!await showConfirm(`Confermare la richiesta N°${r.requestNumber} di ${r.name}?\n\n${productList}\n\nLo stock verrà scalato automaticamente.`)) return;
 
   const errors = [];
@@ -2545,7 +2586,7 @@ function restoreShipmentToStock(shipment) {
 }
 
 function loadShipmentIntoCart(shipment) {
-  shipmentCart = (shipment?.items || []).map(it => ({ id: uid("cart"), productId: it.productId, productName: it.productName, lotExpiry: it.lotExpiry || '', unitMode: it.unitMode === "ct" ? "ct" : "units", qty: Math.max(1, Math.trunc(Number(it.qty)||1)) }));
+  shipmentCart = (shipment?.items || []).map(it => ({ id: uid("cart"), productId: it.productId, productName: it.productName, customRequest: customRequestText(it), lotExpiry: it.lotExpiry || '', unitMode: it.unitMode === "ct" ? "ct" : "units", qty: Math.max(1, Math.trunc(Number(it.qty)||1)) }));
   if (els.cartShipDate) els.cartShipDate.value = formatDateDMY(shipment?.date || todayISO());
   if (els.cartDestination) els.cartDestination.value = shipment?.destination || '';
   if (els.cartRecipient) els.cartRecipient.value = shipment?.recipient || '';
@@ -2686,7 +2727,7 @@ async function exportCatalogueExcel() {
   const lots = [];
   for (const p of (state.products || [])) for (const l of normalizeLots(p.lots || [])) lots.push({ Product: p.name, Expiry: l.expiry === '__unknown__' ? 'Unknown' : l.expiry, Qty: l.qty, Ordered: l.ordered ? 'Yes' : 'No', Status: l.ordered ? 'Ordered' : lotStatus(l.expiry) });
   const shipments = [];
-  for (const s of normalizeShipmentRecords(state.shipments)) for (const it of s.items) shipments.push({ Date: s.date, ShipmentID: s.id, Product: it.productName, Lot: it.lotExpiry === '__unknown__' ? 'Unknown' : it.lotExpiry, Mode: it.unitMode, Qty: it.qty, UnitsQty: it.unitsQty, Destination: s.destination, Recipient: s.recipient, Reference: s.reference, Notes: s.notes, Campionatura: s.campionatura || '' });
+  for (const s of normalizeShipmentRecords(state.shipments)) for (const it of s.items) shipments.push({ Date: s.date, ShipmentID: s.id, Product: it.productName, CustomRequest: customRequestText(it), Lot: it.lotExpiry === '__unknown__' ? 'Unknown' : it.lotExpiry, Mode: it.unitMode, Qty: it.qty, UnitsQty: it.unitsQty, Destination: s.destination, Recipient: s.recipient, Reference: s.reference, Notes: s.notes, Campionatura: s.campionatura || '' });
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(products.length ? products : [{Info:'No products'}]), 'Products');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lots.length ? lots : [{Info:'No lots'}]), 'Lots');
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(shipments.length ? shipments : [{Info:'No shipments'}]), 'Shipments');
@@ -2697,7 +2738,7 @@ async function exportShipmentDraftExcel(draft) {
   if (!draft || !draft.items?.length) { await showAlert("Cart is empty."); return; }
   if (typeof XLSX === 'undefined') { await showAlert('Excel library not loaded.'); return; }
   const wb = XLSX.utils.book_new();
-  const rows = draft.items.map(it => ({ ShipmentID: draft.id, Date: draft.date, Product: it.productName, Lot: it.lotExpiry === '__unknown__' ? 'Unknown' : it.lotExpiry, Mode: it.unitMode, Qty: it.qty, UnitsQty: it.unitsQty, Destination: draft.destination, Recipient: draft.recipient, Reference: draft.reference, Notes: draft.notes, Campionatura: draft.campionatura || '' }));
+  const rows = draft.items.map(it => ({ ShipmentID: draft.id, Date: draft.date, Product: it.productName, CustomRequest: customRequestText(it), Lot: it.lotExpiry === '__unknown__' ? 'Unknown' : it.lotExpiry, Mode: it.unitMode, Qty: it.qty, UnitsQty: it.unitsQty, Destination: draft.destination, Recipient: draft.recipient, Reference: draft.reference, Notes: draft.notes, Campionatura: draft.campionatura || '' }));
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Shipment');
   XLSX.writeFile(wb, `${draft.id}.xlsx`);
 }
@@ -2767,6 +2808,7 @@ async function exportShipmentDraftPDF(draft) {
     doc.text(it.unitMode === 'ct' ? 'CT' : 'u.',163, y + 1);
     doc.text(String(it.unitsQty || '—'),        185, y + 1);
     y += 8;
+    y = writeCustomRequestPDF(doc,it,y);
   });
 
   doc.save(`${draft.id}.pdf`);
