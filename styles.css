@@ -1449,3 +1449,13 @@ input:disabled { background: #f8f9f9; color: #999; cursor: not-allowed; }
 .bc-status-warn{background:#fff7ed;border-color:#fed7aa;color:#9a3412}
 .bc-status-info{background:#eff6ff;border-color:#bfdbfe;color:#1d4ed8}
 #bcTorchBtn[disabled]{opacity:.7;cursor:not-allowed}
+
+/* Operational dashboard */
+.operational-dashboard{padding:14px 20px;background:var(--surface,#fff);border-bottom:1px solid var(--border,#d9e0e5)}
+.operational-dashboard[hidden]{display:none}
+.dashboard-heading{font-size:15px;font-weight:700;margin-bottom:10px;color:inherit}
+.dashboard-metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}
+.dashboard-metric{display:flex;flex-direction:column;gap:7px;align-items:flex-start;text-align:left;padding:12px 14px;background:var(--surface,#fff);color:inherit;border:1px solid var(--border,#d9e0e5);border-radius:8px;cursor:pointer;min-height:75px}
+.dashboard-metric:hover,.dashboard-metric:focus-visible{border-color:var(--accent,#2563eb)}
+.dashboard-metric span{font-size:12px;opacity:.8}.dashboard-metric strong{font-size:23px;font-variant-numeric:tabular-nums}
+@media(max-width:600px){.operational-dashboard{padding:10px}.dashboard-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
