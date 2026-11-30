@@ -719,7 +719,7 @@ function wire() {
   }
   if (btnLogout) {
     btnLogout.addEventListener("click", async () => {
-      try { if (window.sb?.auth) await window.sb.auth.signOut(); } catch(e){}
+      try { if (supabaseClient?.auth) await supabaseClient.auth.signOut(); } catch(e) { console.warn("Sign-out failed:", e); }
       clearPortalSession(); refreshAuthUI(); render();
     });
   }
@@ -1985,10 +1985,22 @@ async function createShipmentFromCart() {
   if (!shipmentCart.length) { await showAlert("Cart is empty."); return; }
   const draft = buildShipmentDraftFromCart(true);
   if (draft.errors.length) { await showAlert(draft.errors.join("\n")); return; }
+  // Stage all withdrawals before touching live inventory.
+  const stagedProducts = new Map();
   for (const item of draft.items) {
-    if (item.isBackorder) continue; // backorder: no stock to withdraw
-    const p = state.products.find(x => x.id === item.productId); if (!p) continue;
-    if (!withdrawFromSpecificLot(p, item.lotExpiry, item.unitsQty)) { await showAlert(`Could not withdraw stock for ${item.productName}.`); return; }
+    if (item.isBackorder) continue;
+    const original = state.products.find(x => x.id === item.productId);
+    if (!original) { await showAlert(`Product not found: ${item.productName}.`); return; }
+    if (!stagedProducts.has(original.id)) {
+      stagedProducts.set(original.id, { ...original, lots: (original.lots || []).map(lot => ({ ...lot })) });
+    }
+    const staged = stagedProducts.get(original.id);
+    if (!withdrawFromSpecificLot(staged, item.lotExpiry, item.unitsQty)) {
+      await showAlert(`Could not withdraw stock for ${item.productName}. No stock was changed.`); return;
+    }
+  }
+  for (const [id, staged] of stagedProducts) {
+    state.products.find(p => p.id === id).lots = staged.lots;
   }
   state.shipments.unshift({ id: draft.id, date: draft.date, destination: draft.destination, recipient: draft.recipient, reference: draft.reference, notes: draft.notes, campionatura: draft.campionatura || '', extraUE: false, createdAt: draft.createdAt, items: draft.items });
   setDirty(true);
