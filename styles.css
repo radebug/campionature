@@ -1459,3 +1459,5 @@ input:disabled { background: #f8f9f9; color: #999; cursor: not-allowed; }
 .dashboard-metric:hover,.dashboard-metric:focus-visible{border-color:var(--accent,#2563eb)}
 .dashboard-metric span{font-size:12px;opacity:.8}.dashboard-metric strong{font-size:23px;font-variant-numeric:tabular-nums}
 @media(max-width:600px){.operational-dashboard{padding:10px}.dashboard-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.operations-dialog{max-width:min(760px,95vw);max-height:90vh;overflow:auto}.operations-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}.operations-list{max-height:240px;overflow:auto;display:grid;gap:6px;margin:12px 0}.operations-list-row{display:flex;align-items:center;gap:8px;padding:8px;border:1px solid var(--border,#ddd);border-radius:8px}.operations-list-row>div{flex:1;overflow-wrap:anywhere}#btnAddressBook{margin-bottom:10px}#btnAddressBook[hidden]{display:none}@media(max-width:600px){.operations-form{grid-template-columns:1fr}.operations-list-row{flex-wrap:wrap}}
