@@ -149,6 +149,9 @@ const SUPABASE_ANON_KEY = window.SUPABASE_ANON_KEY;
 const CATALOGUE_ROW_ID = "main";
 
 let supabaseClient = null;
+let catalogueRevision = null;
+let catalogueSaveQueue = Promise.resolve();
+let catalogueEditVersion = 0;
 
 const PORTAL_SESSION_KEY = "portal_session_v1";
 let portalSession = null;
@@ -174,11 +177,16 @@ function savePortalSession(s) {
 }
 function clearPortalSession() {
   portalSession = null;
+  secureRequests = [];
+  shipmentCart = [];
+  document.getElementById("commRequestsDlg")?.close();
+  const requestBody = document.getElementById("commReqBody");
+  if (requestBody) requestBody.replaceChildren();
   localStorage.removeItem(PORTAL_SESSION_KEY);
   refreshAuthUI();
 }
 function isAdmin() { return portalSession?.role === "admin"; }
-function isCommerciale() { return portalSession?.role === "commerciale"; }
+function isCommerciale() { return ["commerciale", "marketing"].includes(portalSession?.role); }
 function isOmaggiAccount() {
   const username = (portalSession?.username || "").toLowerCase().trim();
   const email = (portalSession?.email || "").toLowerCase().trim();
@@ -186,12 +194,6 @@ function isOmaggiAccount() {
   // Il pulsante deve quindi essere visibile sia per username "omaggi" sia per email che inizia con "omaggi@".
   return username === "omaggi" || username.startsWith("omaggi@") || email === "omaggi" || email.startsWith("omaggi@");
 }
-
-/* ---- Local accounts (no Supabase needed) ---- */
-const LOCAL_ACCOUNTS = {
-  "commerciale": { password: "Balconi1", role: "commerciale" },
-  "marketing":   { password: "vittuone1", role: "commerciale" }
-};
 
 /* ---- EmailJS config (per invio automatico) ---- */
 // Per attivare l'invio automatico:
@@ -228,8 +230,8 @@ function refreshAuthUI() {
   }
 
   // Apply role class to body for CSS targeting
-  document.body.classList.remove('role-admin', 'role-commerciale', 'role-viewer');
-  if (portalSession?.role) document.body.classList.add('role-' + portalSession.role);
+  document.body.classList.remove('role-admin', 'role-commerciale', 'role-marketing', 'role-viewer');
+  if (portalSession?.role) document.body.classList.add('role-' + (isCommerciale() ? 'commerciale' : portalSession.role));
 
   // Show info banner for commerciale role
   const commBanner = document.getElementById('commInfoBanner');
@@ -267,42 +269,30 @@ function refreshAuthUI() {
     els.btnResetAllStock.disabled = !showReset;
   }
   const btnCommRequests = document.getElementById('btnCommRequests');
-  if (btnCommRequests) btnCommRequests.style.display = isAdmin() ? '' : 'none';
+  if (btnCommRequests) btnCommRequests.style.display = (isAdmin() || isCommerciale()) ? '' : 'none';
   // Commerciale: hide/show cart form elements accordingly
   updateCartUIForRole();
   // Barcode buttons: update visibility based on login state
   if (typeof refreshBarcodeButtons === 'function') refreshBarcodeButtons();
 }
 
-async function initSupabase() {
-  if (!SUPABASE_URL || !SUPABASE_ANON_KEY || String(SUPABASE_URL).includes("PASTE_")) {
-    console.warn("Supabase not configured yet.");
-    return;
+function applyVerifiedUser(user) {
+  const role = user?.app_metadata?.sampling_role || (user?.email === "omaggi@campionature.local" ? "admin" : null);
+  if (!["admin", "commerciale", "marketing"].includes(role)) {
+    clearPortalSession();
+    return false;
   }
+  portalSession = { token: "verified", username: user.email.split("@")[0], email: user.email, role, userId: user.id };
+  refreshAuthUI();
+  return true;
+}
+async function initSupabase() {
+  localStorage.removeItem(PORTAL_SESSION_KEY);
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return;
   supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
-
-  // Restore Supabase auth session from stored tokens so login survives page reload
-  try {
-    const raw = localStorage.getItem(PORTAL_SESSION_KEY);
-    if (raw) {
-      const s = JSON.parse(raw);
-      if (s && s.supabaseSession && s.supabaseSession.access_token && s.supabaseSession.refresh_token) {
-        await supabaseClient.auth.setSession({
-          access_token: s.supabaseSession.access_token,
-          refresh_token: s.supabaseSession.refresh_token
-        });
-        const refreshed = await supabaseClient.auth.getSession();
-        if (refreshed.data && refreshed.data.session) {
-          const sess = refreshed.data.session;
-          s.supabaseSession = { access_token: sess.access_token, refresh_token: sess.refresh_token };
-          s.token = sess.access_token;
-          s.exp = Math.floor(new Date(sess.expires_at || 0).getTime() / 1000) || Math.floor(Date.now()/1000) + 3600;
-          localStorage.setItem(PORTAL_SESSION_KEY, JSON.stringify(s));
-          portalSession = s;
-        }
-      }
-    }
-  } catch(e) { console.warn("Session restore failed:", e); }
+  const { data, error } = await supabaseClient.auth.getUser();
+  if (!error && data.user) applyVerifiedUser(data.user);
+  else clearPortalSession();
 }
 
 async function loadCatalogueOnline() {
@@ -316,6 +306,7 @@ async function loadCatalogueOnline() {
   const obj = data?.data || {};
   validateAndNormalize(obj);
   state = obj;
+  catalogueRevision = data.updated_at;
   loadedFileName = "online:supabase/catalogue/main";
   setEnabled(true);
   setDirty(false);
@@ -325,37 +316,27 @@ async function loadCatalogueOnline() {
 }
 
 async function portalLogin(username, password) {
-  // Check local accounts first (e.g. commerciale)
-  const localAccount = LOCAL_ACCOUNTS[username.toLowerCase()];
-  if (localAccount) {
-    if (password !== localAccount.password) { await showAlert("Login failed: password errata."); return; }
-    savePortalSession({
-      token: "local_" + username + "_" + Date.now(),
-      role: localAccount.role,
-      username,
-      exp: Math.floor(Date.now()/1000) + 86400 * 7
-    });
+  if (!supabaseClient) { await showAlert("Supabase not configured."); return; }
+  const normalized = username.trim().toLowerCase();
+  const email = normalized.includes("@") ? normalized : normalized + "@campionature.local";
+  const { data, error } = await supabaseClient.auth.signInWithPassword({ email, password });
+  if (error || !data?.user) { await showAlert("Login failed: " + (error?.message || "Invalid credentials")); return; }
+  if (!applyVerifiedUser(data.user)) {
+    await supabaseClient.auth.signOut();
+    await showAlert("Account non autorizzato. Contattare l'amministratore.");
     return;
   }
-  if (!supabaseClient) { await showAlert("Supabase not configured."); return; }
-  const adminEmail = window.ADMIN_EMAIL || `${username}@campionature.local`;
-  const { data, error } = await supabaseClient.auth.signInWithPassword({ email: adminEmail, password });
-  if (error) { await showAlert("Login failed: " + error.message); return; }
-  const session = data?.session;
-  if (!session?.access_token) { await showAlert("Login failed"); return; }
-  savePortalSession({
-    token: session.access_token,
-    role: "admin",
-    username,
-    exp: Math.floor(new Date(session.expires_at || 0).getTime() / 1000) || Math.floor(Date.now()/1000)+86400*7,
-    supabaseSession: { access_token: session.access_token, refresh_token: session.refresh_token }
-  });
+  await loadCatalogueOnline();
+  if (state) render();
 }
 
 function updateCartUIForRole() {
   const comm = isCommerciale();
   const cartForm = document.querySelector('.cart-form');
   if (!cartForm) return;
+  let addressButton=document.getElementById('btnAddressBook');
+  if(!addressButton){addressButton=operationButton('Rubrica destinatari',openAddressBook);addressButton.id='btnAddressBook';cartForm.prepend(addressButton);}
+  addressButton.hidden=!(isAdmin()||isCommerciale());
 
   // Elements that belong to the admin/normal shipment form
   const adminEls = [
@@ -452,7 +433,10 @@ function updateCartUIForRole() {
   }
 }
 
+let samplingSubmissionInFlight = false;
 async function sendSamplingRequest() {
+  if (samplingSubmissionInFlight) return;
+  if (!isCommerciale() || !supabaseClient) { await showAlert("Accesso commerciale o marketing richiesto."); return; }
   if (!shipmentCart.length) { await showAlert("Il carrello è vuoto."); return; }
 
 
@@ -472,16 +456,41 @@ async function sendSamplingRequest() {
   if (!reference) { await showAlert("Il campo Riferimento è obbligatorio."); document.getElementById('commReference')?.focus(); return; }
   if (!noAddress && !address) { await showAlert("Il campo Indirizzo è obbligatorio. Se non hai un indirizzo, spunta 'Non ho un indirizzo'."); document.getElementById('commAddress')?.focus(); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { await showAlert("Inserisci un indirizzo email valido."); document.getElementById('commEmail')?.focus(); return; }
-  if (!EMAILJS_CONFIGURED) { await showAlert("⚠ EmailJS non è configurato. Contatta l'amministratore."); return; }
+  // Email and PDF are optional side effects of a persisted request.
 
-  // ---- Numero progressivo (PRIMA del PDF) ----
-  const existingRequests = Array.isArray(state?.commercialeRequests) ? state.commercialeRequests : [];
-  const requestNumber = existingRequests.length + 1;
-
+  const requestRecord = {
+    name, email, reference, destination, address, notes, deliveryDate: delivDate,
+    items: shipmentCart.map(item => ({
+      productId: item.productId, productName: item.productName, qty: item.qty, unitMode: item.unitMode
+    }))
+  };
+  const submitButton = document.getElementById('btnSendSamplingRequest');
+  if (submitButton?.disabled) return;
+  samplingSubmissionInFlight = true;
+  if (submitButton) submitButton.disabled = true;
+  let saved;
+  try {
+    const { data, error } = await supabaseClient.from('sampling_requests_v2')
+      .insert({ payload: requestRecord }).select('id,request_number').single();
+    if (error || !data) throw error || new Error("Missing request number");
+    saved = data;
+  } catch (error) {
+    samplingSubmissionInFlight = false;
+    if (submitButton) submitButton.disabled = false;
+    await showAlert("Salvataggio non confermato: " + error.message + ". Controlla lo storico prima di riprovare.");
+    return;
+  }
+  const requestNumber = saved.request_number;
+  const submittedItems = requestRecord.items;
+  shipmentCart = [];
+  const warnings = [];
+  let doc = null;
+  let pdfFileName = "";
+  try {
   // ---- Build PDF ----
   const jspdfNs = window.jspdf;
-  if (!jspdfNs?.jsPDF) { await showAlert("PDF library not loaded."); return; }
-  const doc = new jspdfNs.jsPDF();
+  if (!jspdfNs?.jsPDF) throw new Error("Libreria PDF non disponibile");
+  doc = new jspdfNs.jsPDF();
   let y = 18;
 
   doc.setFillColor(19, 25, 33);
@@ -523,7 +532,7 @@ async function sendSamplingRequest() {
   doc.text('#', 16, y + 3); doc.text('Prodotto', 24, y + 3); doc.text('Quantità', 145, y + 3); doc.text('Modalità', 170, y + 3);
   y += 10;
   doc.setFont(undefined, 'normal');
-  shipmentCart.forEach((item, i) => {
+  submittedItems.forEach((item, i) => {
     if (y > 275) { doc.addPage(); y = 16; }
     const bg = i % 2 === 0 ? [255, 255, 255] : [248, 250, 250];
     doc.setFillColor(...bg); doc.rect(14, y - 4, 182, 8, 'F');
@@ -534,45 +543,13 @@ async function sendSamplingRequest() {
     y += 8;
   });
 
-  const pdfFileName = `campionatura_N${requestNumber}_${name.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
-  const pdfBase64   = doc.output('datauristring').split(',')[1];
+  pdfFileName = `campionatura_N${requestNumber}_${name.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  doc.save(pdfFileName);
+  } catch(error) { warnings.push("PDF: " + error.message); }
 
-  // ---- Salva su Supabase ----
-  const requestRecord = {
-    id: uid('creq'),
-    requestNumber,
-    createdAt: new Date().toISOString(),
-    status: 'pending',
-    name, email, reference, destination, address, notes,
-    deliveryDate: delivDate,
-    items: shipmentCart.map(item => ({
-      productId: item.productId,
-      productName: item.productName,
-      qty: item.qty,
-      unitMode: item.unitMode,
-    })),
-    pdfBase64,
-    pdfFileName,
-  };
-  try {
-    if (supabaseClient) {
-      const existing = await supabaseClient.from('catalogue').select('data').eq('id', CATALOGUE_ROW_ID).single();
-      if (existing.data?.data) {
-        const cat = existing.data.data;
-        if (!Array.isArray(cat.commercialeRequests)) cat.commercialeRequests = [];
-        cat.commercialeRequests.unshift(requestRecord);
-        await supabaseClient.from('catalogue').upsert({ id: CATALOGUE_ROW_ID, data: cat, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-      }
-    }
-  } catch(e) { console.warn('Supabase save failed:', e); }
-
-  if (state) {
-    if (!Array.isArray(state.commercialeRequests)) state.commercialeRequests = [];
-    state.commercialeRequests.unshift(requestRecord);
-  }
 
   // ---- Testo email ----
-  const productList = shipmentCart.map((it, i) =>
+  const productList = submittedItems.map((it, i) =>
     `  ${i + 1}. ${it.productName} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`
   ).join('\n');
   const emailBody = [
@@ -595,11 +572,13 @@ async function sendSamplingRequest() {
   const origText = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Invio in corso…'; }
   try {
+    if (!EMAILJS_CONFIGURED) throw new Error('EmailJS non configurato');
     if (!window.emailjs) {
       await new Promise((resolve, reject) => {
         const s = document.createElement('script');
         s.src = 'https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js';
-        s.onload = resolve; s.onerror = reject;
+        const timer = setTimeout(()=>reject(new Error('Timeout caricamento servizio email')),15000);
+        s.onload = ()=>{clearTimeout(timer);resolve();}; s.onerror = ()=>{clearTimeout(timer);reject(new Error('Servizio email non disponibile'));};
         document.head.appendChild(s);
       });
     }
@@ -620,14 +599,14 @@ async function sendSamplingRequest() {
       date:           new Date().toLocaleDateString('it-IT'),
       message:        emailBody,
     });
-    // Scarica sempre il PDF come ricevuta
-    doc.save(pdfFileName);
-    await showAlert(`✅ Richiesta N°${requestNumber} inviata!\nIl PDF è stato scaricato come ricevuta.`);
   } catch(err) {
-    await showAlert(`❌ Invio fallito: ${err?.text || err?.message || String(err)}`);
+    warnings.push("Email: " + (err?.text || err?.message || String(err)));
   } finally {
+    samplingSubmissionInFlight = false;
     if (btn) { btn.disabled = false; btn.textContent = origText; }
+    render();
   }
+  await showAlert("Richiesta N°" + requestNumber + " registrata." + (warnings.length ? "\n" + warnings.join("\n") + "\nNon inviare nuovamente la richiesta." : "\nNotifica inviata e ricevuta PDF scaricata."));
 }
 
 async function clearCommCart() {
@@ -647,15 +626,39 @@ async function clearCommCart() {
 }
 
 
+// Serialize saves and compare the last loaded database revision before writing.
+function persistCatalogue() {
+  const operation = catalogueSaveQueue.then(async () => {
+    if (!isAdmin() || !supabaseClient || !state || !catalogueRevision)
+      throw new Error("Online admin session and loaded catalogue required.");
+    const version = catalogueEditVersion;
+    const payload = JSON.parse(JSON.stringify(state));
+    payload._dirty = false;
+    const timestamp = new Date().toISOString();
+    const { data, error } = await supabaseClient.from("catalogue")
+      .update({ data: payload, updated_at: timestamp })
+      .eq("id", CATALOGUE_ROW_ID).eq("updated_at", catalogueRevision)
+      .select("updated_at").maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error("Catalogue changed on another device. Your changes remain unsaved; export a backup before reloading.");
+    catalogueRevision = data.updated_at;
+    if (version === catalogueEditVersion) setDirty(false);
+  });
+  catalogueSaveQueue = operation.catch(() => {});
+  return operation;
+}
+function showSaveFailure(error) {
+  if (state) state._dirty = true;
+  if (els.fileNote) els.fileNote.textContent = "⚠ Unsaved: " + error.message;
+}
 async function portalSaveCatalogue() {
-  if (!isAdmin()) { await showAlert("Admin login required to save."); return; }
-  if (!supabaseClient) { await showAlert("Supabase not configured yet."); return; }
-  const { error } = await supabaseClient
-    .from("catalogue")
-    .upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: "id" });
-  if (error) { await showAlert("Save failed: " + error.message); return; }
-  setDirty(false);
-  await showAlert("Saved online ✅");
+  try {
+    await persistCatalogue();
+    await showAlert("Saved online ✅");
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -711,16 +714,18 @@ function wire() {
   if (btnLogin) {
     btnLogin.addEventListener("click", async () => {
       const username = (authUser?.value || "omaggi").trim();
-      const password = (authPass?.value || "").trim();
+      const password = authPass?.value || "";
       if (!password) { await showAlert("Inserisci la password"); return; }
       await portalLogin(username, password);
-      refreshAuthUI(); render();
+      if (authPass) authPass.value = "";
+      refreshAuthUI(); if (state) render();
     });
   }
   if (btnLogout) {
     btnLogout.addEventListener("click", async () => {
-      try { if (window.sb?.auth) await window.sb.auth.signOut(); } catch(e){}
-      clearPortalSession(); refreshAuthUI(); render();
+      if (state?._dirty && isAdmin()) { await showAlert("Salva le modifiche prima di uscire."); return; }
+      try { if (supabaseClient?.auth) { const {error}=await supabaseClient.auth.signOut(); if(error)throw error; } } catch(e) { await showAlert("Logout non riuscito: "+e.message); return; }
+      clearPortalSession(); refreshAuthUI(); if (state) render();
     });
   }
   if (authPass) {
@@ -947,21 +952,15 @@ function requestSupabaseAutosave() {
   if (!supabaseClient || !isAdmin() || !state) return;
   if (supabaseAutosaveTimer) clearTimeout(supabaseAutosaveTimer);
   supabaseAutosaveTimer = setTimeout(async () => {
-    try {
-      const { error } = await supabaseClient
-        .from("catalogue")
-        .upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: "id" });
-      if (!error) {
-        state._dirty = false;
-        if (els.fileNote) els.fileNote.textContent = (loadedFileName ? `📂 ${loadedFileName}` : "Loaded.") + " • ✓ Saved";
-      }
-    } catch(e) { console.warn("Autosave failed:", e); }
+    try { await persistCatalogue(); }
+    catch (error) { showSaveFailure(error); }
   }, 800);
 }
 
 function setDirty(isDirty) {
   if (!state) return;
   state._dirty = !!isDirty;
+  if (isDirty) catalogueEditVersion++;
   if (els.fileNote) {
     els.fileNote.textContent =
       (loadedFileName ? `📂 ${loadedFileName}` : "Loaded.")
@@ -1006,7 +1005,152 @@ function validateAndNormalize(obj) {
   }
 }
 
+function makeOperationsDialog(title) {
+  const d = document.createElement('dialog'); d.className = 'dlg operations-dialog';
+  const body = document.createElement('div'); body.className = 'dlgBody wide';
+  const h = document.createElement('div'); h.className = 'dlgTitle'; h.textContent = title;
+  const close = document.createElement('button'); close.type='button'; close.className='btn ghost'; close.textContent='Chiudi';
+  close.onclick=()=>d.close(); body.append(h); d.append(body); document.body.append(d);
+  d.addEventListener('close',()=>d.remove(),{once:true});
+  return {d,body,close};
+}
+function operationField(parent,label,value='',required=false) {
+  const wrap=document.createElement('label'); wrap.className='row';
+  const caption=document.createElement('span'); caption.textContent=label;
+  const input=document.createElement('input'); input.value=value; input.required=required; input.maxLength=1000;
+  wrap.append(caption,input); parent.append(wrap); return input;
+}
+function operationButton(label,action) {
+  const button=document.createElement('button'); button.type='button'; button.className='btn ghost';
+  button.textContent=label; button.addEventListener('click',action); return button;
+}
+async function openAddressBook() {
+  if (!isAdmin() && !isCommerciale()) return;
+  const {data,error}=await supabaseClient.from('sampling_addresses').select('*').order('label');
+  if(error){await showAlert(error.message);return;}
+  const {d,body,close}=makeOperationsDialog('Rubrica clienti e destinatari');
+  const search=operationField(body,'Cerca cliente o indirizzo');
+  const list=document.createElement('div'); list.className='operations-list'; body.append(list);
+  const fields=[['label','Nome indirizzo'],['company','Cliente / azienda'],['contact','Destinatario'],['address','Via e numero civico'],['city','Città'],['postal_code','CAP'],['country','Paese'],['phone','Telefono']];
+  const form=document.createElement('form'); form.className='operations-form'; body.append(form);
+  let editing=null; const inputs={};
+  for(const [key,label] of fields) inputs[key]=operationField(form,label,'',['label','company','address'].includes(key));
+  const save=document.createElement('button');save.type='submit';save.className='btn primary';save.textContent='Salva indirizzo';form.append(save);
+  const reset=operationButton('Nuovo indirizzo',()=>{editing=null;form.reset();});body.append(reset,close);
+  function paint(){
+    list.replaceChildren();const q=search.value.toLowerCase();
+    for(const a of data.filter(a=>[a.label,a.company,a.address,a.city,a.country,a.contact].join(' ').toLowerCase().includes(q))){
+      const row=document.createElement('div');row.className='operations-list-row';
+      const text=document.createElement('div');text.textContent=[a.label,a.company,a.address,a.postal_code,a.city,a.country].filter(Boolean).join(' · ');
+      const use=operationButton('Usa',()=>{
+        const set=(id,v)=>{const el=document.getElementById(id);if(el)el.value=v||'';};
+        if(isCommerciale()){
+          const no=document.getElementById('commNoAddress');if(no?.checked){no.checked=false;no.dispatchEvent(new Event('change'));}
+          set('commReference',a.company);set('commAddress',[a.address,a.postal_code,a.city,a.country,a.contact,a.phone].filter(Boolean).join(', '));set('commDestination',[a.city,a.country].filter(Boolean).join(', '));
+        }else{
+          set('cartRecipient',a.contact||a.company);set('cartDestination',[a.city,a.country].filter(Boolean).join(', '));
+          set('cartNotes',[a.company,a.address,a.postal_code,a.city,a.country,a.phone].filter(Boolean).join(', '));
+        }
+        d.close();
+      });
+      const edit=operationButton('Modifica',()=>{editing=a.id;for(const [key] of fields)inputs[key].value=a[key]||'';});
+      row.append(text,use,edit);list.append(row);
+    }
+    if(!list.children.length)list.textContent='Nessun indirizzo trovato.';
+  }
+  search.addEventListener('input',paint);paint();
+  form.addEventListener('submit',async e=>{
+    e.preventDefault();save.disabled=true;
+    try{
+      const payload=Object.fromEntries(fields.map(([key])=>[key,inputs[key].value.trim()]));
+      if(!payload.label||!payload.company||!payload.address)throw new Error('Compila nome, cliente e indirizzo.');
+      const query=editing?supabaseClient.from('sampling_addresses').update(payload).eq('id',editing):supabaseClient.from('sampling_addresses').insert(payload);
+      const {error}=await query.select('id').single();if(error)throw error;
+      d.close();await openAddressBook();
+    }catch(error){await showAlert('Salvataggio non riuscito: '+error.message);}finally{save.disabled=false;}
+  });
+  d.showModal();
+}
+async function openTrackingEditor(shipmentId) {
+  if(!isAdmin())return;
+  const {data,error}=await supabaseClient.from('sampling_tracking').select('*').eq('shipment_id',shipmentId).maybeSingle();
+  if(error){await showAlert(error.message);return;}
+  const {d,body,close}=makeOperationsDialog('Tracking spedizione');
+  const form=document.createElement('form');form.className='operations-form';body.append(form);
+  const choose=(label,values,current)=>{
+    const wrap=document.createElement('label');wrap.className='row';const span=document.createElement('span');span.textContent=label;
+    const select=document.createElement('select');for(const [v,t] of values){const o=document.createElement('option');o.value=v;o.textContent=t;select.append(o);}select.value=current||values[0][0];wrap.append(span,select);form.append(wrap);return select;
+  };
+  const carrier=choose('Corriere',[['DHL','DHL'],['UPS','UPS'],['FedEx','FedEx'],['Other','Altro']],data?.carrier);
+  const number=operationField(form,'Numero tracking',data?.tracking_number||'',true);number.maxLength=100;
+  const status=choose('Stato (aggiornamento manuale)',[['registered','Registrata'],['shipped','Spedita'],['delivered','Consegnata'],['exception','Problema di consegna']],data?.status);
+  const save=document.createElement('button');save.type='submit';save.className='btn primary';save.textContent='Salva tracking';form.append(save);
+  const links={DHL:'https://www.dhl.com/global-en/home/tracking.html?tracking-id=',UPS:'https://www.ups.com/track?tracknum=',FedEx:'https://www.fedex.com/fedextrack/?trknbr='};
+  body.append(operationButton('Apri sito corriere',()=>{if(number.value.trim()&&links[carrier.value])window.open(links[carrier.value]+encodeURIComponent(number.value.trim()),'_blank','noopener,noreferrer');else showAlert('Inserisci un tracking e seleziona un corriere supportato.');}),close);
+  form.onsubmit=async e=>{e.preventDefault();save.disabled=true;try{
+    if(!number.value.trim())throw new Error('Numero tracking obbligatorio.');
+    const {error}=await supabaseClient.from('sampling_tracking').upsert({shipment_id:shipmentId,carrier:carrier.value,tracking_number:number.value.trim(),status:status.value,updated_at:new Date().toISOString()});
+    if(error)throw error;d.close();await showAlert('Tracking salvato.');
+  }catch(error){await showAlert(error.message);}finally{save.disabled=false;}};
+  d.showModal();
+}
+function exportOperationsReport(){
+  if(!isAdmin()||!state||!window.XLSX)return;
+  const wb=XLSX.utils.book_new();
+  const products=(state.products||[]).map(p=>({Prodotto:p.name,Codici:(p.codes||[]).join(', '),Disponibili:normalizeLots(p.lots).filter(l=>!l.ordered&&(l.expiry==='__unknown__'||l.expiry>=todayISO())).reduce((n,l)=>n+l.qty,0),Ordinati:normalizeLots(p.lots).filter(l=>l.ordered).reduce((n,l)=>n+l.qty,0),Posizione:p.position||'',Discontinued:!!p.discontinued}));
+  const lots=(state.products||[]).flatMap(p=>normalizeLots(p.lots).map(l=>({Prodotto:p.name,Scadenza:l.expiry,Quantita:l.qty,Ordinato:l.ordered,Stato:l.ordered?'Ordinato':lotStatus(l.expiry)})));
+  const shipments=normalizeShipmentRecords(state.shipments).flatMap(s=>s.items.map(i=>({Data:s.date,Campionatura:s.campionatura,Destinazione:s.destination,Destinatario:s.recipient,Prodotto:i.productName,Unita:i.unitsQty,Lotto:i.lotExpiry})));
+  for(const [name,rows] of [['Prodotti',products],['Lotti',lots],['Spedizioni',shipments]])XLSX.utils.book_append_sheet(wb,XLSX.utils.json_to_sheet(rows),name);
+  XLSX.writeFile(wb,'Campionature_report_'+todayISO()+'.xlsx');
+}
+
+function renderOperationalDashboard() {
+  let panel = document.getElementById('operationalDashboard');
+  if (!panel) {
+    panel = document.createElement('section');
+    panel.id = 'operationalDashboard';
+    panel.className = 'operational-dashboard';
+    document.querySelector('.layout')?.before(panel);
+  }
+  panel.hidden = !isAdmin() || !state;
+  if (panel.hidden) return;
+  const products = (state.products || []).filter(p => !p.discontinued);
+  const usable = p => normalizeLots(p.lots).filter(l => !l.ordered && l.qty > 0 && (l.expiry === '__unknown__' || l.expiry >= todayISO())).reduce((sum,l) => sum+l.qty,0);
+  const expiring = products.filter(p => normalizeLots(p.lots).some(l => !l.ordered && l.qty > 0 && l.expiry !== '__unknown__' && ['expired','expiring'].includes(lotStatus(l.expiry)))).length;
+  const metrics = [
+    ['Prodotti attivi',products.length,'__all__'],
+    ['Con disponibilità',products.filter(p=>usable(p)>0).length,'__in__'],
+    ['Senza stock utilizzabile',products.filter(p=>usable(p)===0).length,'__out__'],
+    ['In scadenza / scaduti',expiring,'__exp__'],
+    ['Spedizioni',(state.shipments || []).length,'shipments']
+  ];
+  panel.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'dashboard-heading';
+  heading.textContent = 'Dashboard operativa';
+  panel.append(heading);
+  const grid = document.createElement('div');
+  grid.className = 'dashboard-metrics';
+  panel.append(grid);
+  for (const [label,value,filter] of metrics) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'dashboard-metric';
+    const title = document.createElement('span'); title.textContent = label;
+    const number = document.createElement('strong'); number.textContent = String(value);
+    button.append(title,number);
+    button.addEventListener('click',()=> { if(filter==='shipments') openShipmentHistoryDlg(); else { ui.selectedCategoryId=filter; render(); } });
+    grid.append(button);
+  }
+  const requests = document.createElement('button');
+  requests.type='button'; requests.className='dashboard-metric';
+  const label = document.createElement('span'); label.textContent='Richieste commerciali';
+  const value = document.createElement('strong'); value.textContent='Apri';
+  requests.append(label,value); requests.addEventListener('click',openCommRequestsDlg); grid.append(requests);
+  grid.append(operationButton('Rubrica clienti',openAddressBook),operationButton('Report Excel',exportOperationsReport));
+}
+
 function render() {
+  renderOperationalDashboard();
   renderCategories();
   renderFilterLine();
   renderProducts();
@@ -1985,10 +2129,22 @@ async function createShipmentFromCart() {
   if (!shipmentCart.length) { await showAlert("Cart is empty."); return; }
   const draft = buildShipmentDraftFromCart(true);
   if (draft.errors.length) { await showAlert(draft.errors.join("\n")); return; }
+  // Stage all withdrawals before touching live inventory.
+  const stagedProducts = new Map();
   for (const item of draft.items) {
-    if (item.isBackorder) continue; // backorder: no stock to withdraw
-    const p = state.products.find(x => x.id === item.productId); if (!p) continue;
-    if (!withdrawFromSpecificLot(p, item.lotExpiry, item.unitsQty)) { await showAlert(`Could not withdraw stock for ${item.productName}.`); return; }
+    if (item.isBackorder) continue;
+    const original = state.products.find(x => x.id === item.productId);
+    if (!original) { await showAlert(`Product not found: ${item.productName}.`); return; }
+    if (!stagedProducts.has(original.id)) {
+      stagedProducts.set(original.id, { ...original, lots: (original.lots || []).map(lot => ({ ...lot })) });
+    }
+    const staged = stagedProducts.get(original.id);
+    if (!withdrawFromSpecificLot(staged, item.lotExpiry, item.unitsQty)) {
+      await showAlert(`Could not withdraw stock for ${item.productName}. No stock was changed.`); return;
+    }
+  }
+  for (const [id, staged] of stagedProducts) {
+    state.products.find(p => p.id === id).lots = staged.lots;
   }
   state.shipments.unshift({ id: draft.id, date: draft.date, destination: draft.destination, recipient: draft.recipient, reference: draft.reference, notes: draft.notes, campionatura: draft.campionatura || '', extraUE: false, createdAt: draft.createdAt, items: draft.items });
   setDirty(true);
@@ -2046,11 +2202,13 @@ function renderShipmentHistory() {
         <td class="shipDel">
           <div class="shipRowActions">
             <button class="btn small ghost" type="button" data-act="pdf">📄 PDF</button>
+            ${isAdmin() ? '<button class="btn small ghost" type="button" data-act="tracking">Tracking</button>' : ''}
             <button class="btn small ghost" type="button" data-act="edit">✏ Edit</button>
             ${isAdmin() ? '<button class="btn small ghost danger" type="button" data-act="del">🗑 Del</button>' : ''}
           </div>
         </td>`;
       tr.querySelector('[data-act="pdf"]')?.addEventListener('click', () => exportShipmentFromHistory(s.id, 'pdf'));
+      tr.querySelector('[data-act="tracking"]')?.addEventListener('click',()=>openTrackingEditor(s.id));
       tr.querySelector('[data-act="edit"]')?.addEventListener('click', async () => {
         els.shipHistDlg?.close();
         await new Promise(r => setTimeout(r, 80));
@@ -2068,10 +2226,15 @@ function renderShipmentHistory() {
 }
 
 /* =================== RICHIESTE COMMERCIALI =================== */
+let secureRequests = [];
 async function openCommRequestsDlg() {
-  if (!isAdmin()) { await showAlert("Login come admin richiesto."); return; }
+  if (!isAdmin() && !isCommerciale()) return;
   const dlg = document.getElementById('commRequestsDlg');
   if (!dlg) return;
+  const { data, error } = await supabaseClient.from('sampling_requests_v2')
+    .select('id,request_number,created_at,status,payload').order('request_number', { ascending: false });
+  if (error) { await showAlert("Impossibile leggere le richieste: " + error.message); return; }
+  secureRequests = data.map(row => ({ ...row.payload, id: row.id, requestNumber: row.request_number, createdAt: row.created_at, status: row.status, secure: true }));
   renderCommRequests();
   dlg.showModal();
 }
@@ -2083,7 +2246,7 @@ function renderCommRequests() {
   tbody.innerHTML = '';
 
   const q = (document.getElementById('commReqSearch')?.value || '').toLowerCase();
-  const all = Array.isArray(state?.commercialeRequests) ? state.commercialeRequests : [];
+  const all = [...secureRequests, ...(isAdmin() && Array.isArray(state?.commercialeRequests) ? state.commercialeRequests : [])];
   const rows = all.filter(r => {
     if (!q) return true;
     return [r.name, r.email, r.reference, r.destination, String(r.requestNumber||'')].join(' ').toLowerCase().includes(q);
@@ -2099,13 +2262,13 @@ function renderCommRequests() {
     const date = r.createdAt ? new Date(r.createdAt).toLocaleDateString('it-IT') : '—';
     const products = (r.items || []).map(it => `${it.productName} ×${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'u.'}`).join(', ');
     const isConfirmed = r.status === 'confirmed';
-    const statusBadge = isConfirmed
+    const statusBadge = r.status === 'cancelled' ? '<span>Annullata</span>' : isConfirmed
       ? `<span style="background:#d4edda;color:#155724;border:1px solid #c3e6cb;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700">✅ Confermata</span>`
       : `<span style="background:#fff3cd;color:#856404;border:1px solid #ffeeba;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700">⏳ In attesa</span>`;
 
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td style="font-weight:700;color:var(--accent)">N°${r.requestNumber || '—'}</td>
+      <td style="font-weight:700;color:var(--accent)">N°${escapeHtml(String(r.requestNumber || '—'))}</td>
       <td style="white-space:nowrap">${date}</td>
       <td><b>${escapeHtml(r.name || '—')}</b></td>
       <td style="font-size:12px">${escapeHtml(r.email || '—')}</td>
@@ -2117,9 +2280,9 @@ function renderCommRequests() {
       <td>
         <div style="display:flex;gap:4px;flex-wrap:wrap">
           ${r.pdfBase64 ? `<button class="btn small primary" type="button" data-act="pdf-dl">📄 PDF</button>` : ''}
-          ${!isConfirmed ? `<button class="btn small" style="background:linear-gradient(to bottom,#d4edda,#c3e6cb);border-color:#28a745;color:#155724" type="button" data-act="confirm">✅ Conferma</button>` : ''}
+          ${isAdmin() && r.status === 'pending' ? `<button class="btn small" style="background:linear-gradient(to bottom,#d4edda,#c3e6cb);border-color:#28a745;color:#155724" type="button" data-act="confirm">✅ Conferma</button>` : ''}
           <button class="btn small ghost" type="button" data-act="email">📧 Email</button>
-          <button class="btn small ghost danger" type="button" data-act="delete" title="Elimina richiesta">🗑</button>
+          ${!r.secure && isAdmin() ? `<button class="btn small ghost danger" type="button" data-act="delete" title="Elimina richiesta">🗑</button>` : ""}
         </div>
       </td>`;
 
@@ -2135,11 +2298,11 @@ function renderCommRequests() {
 
     // Confirm: scale stock
     if (!isConfirmed) {
-      tr.querySelector('[data-act="confirm"]')?.addEventListener('click', () => confirmCommRequest(r.id));
+      tr.querySelector('[data-act="confirm"]')?.addEventListener('click', () => r.secure ? confirmSecureRequest(r.id) : confirmCommRequest(r.id));
     }
 
     // Delete request
-    tr.querySelector('[data-act="delete"]').addEventListener('click', () => deleteCommRequest(r.id));
+    tr.querySelector('[data-act="delete"]')?.addEventListener('click', () => deleteCommRequest(r.id));
 
     // Email precompilata al commerciale
     tr.querySelector('[data-act="email"]').addEventListener('click', () => {
@@ -2162,6 +2325,25 @@ function renderCommRequests() {
     tbody.appendChild(tr);
   }
   if (countEl) countEl.textContent = `${rows.length} richiesta${rows.length === 1 ? '' : 'e'}`;
+}
+
+async function confirmSecureRequest(requestId) {
+  if (!isAdmin()) return;
+  const r = secureRequests.find(x => x.id === requestId);
+  if (!r || r.status !== 'pending') return;
+  if (state?._dirty) { await showAlert("Salva prima le modifiche al catalogo."); return; }
+  if (!await showConfirm("Confermare la richiesta N°" + r.requestNumber + "? Lo stock disponibile verrà scalato.")) return;
+  try {
+    await catalogueSaveQueue;
+    if (state?._dirty) throw new Error("Modifiche non salvate.");
+    const { error } = await supabaseClient.rpc('confirm_sampling_v2', {p_request_id: requestId});
+    if (error) throw error;
+  } catch (error) { await showAlert("Conferma non riuscita: " + error.message); return; }
+  const ok = await loadCatalogueOnline();
+  const dlg = document.getElementById('commRequestsDlg');
+  if (dlg?.open) dlg.close();
+  await openCommRequestsDlg();
+  await showAlert(ok ? "Richiesta confermata e stock aggiornato." : "Richiesta confermata. Ricaricare il catalogo prima di continuare.");
 }
 
 async function confirmCommRequest(requestId) {
@@ -2303,10 +2485,14 @@ async function confirmCommRequest(requestId) {
   render();
   // Persist to Supabase
   try {
-    if (supabaseClient) {
-      await supabaseClient.from('catalogue').upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-    }
-  } catch(e) { console.warn('Supabase save failed:', e); }
+    catalogueEditVersion++;
+    await persistCatalogue();
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+    renderCommRequests();
+    return;
+  }
 
   await showAlert(`✅ Richiesta N°${r.requestNumber} confermata!\nLo stock è stato scalato.`);
   renderCommRequests();
@@ -2322,10 +2508,14 @@ async function deleteCommRequest(requestId) {
   state.commercialeRequests = state.commercialeRequests.filter(x => x.id !== requestId);
 
   try {
-    if (supabaseClient) {
-      await supabaseClient.from('catalogue').upsert({ id: CATALOGUE_ROW_ID, data: state, updated_at: new Date().toISOString() }, { onConflict: 'id' });
-    }
-  } catch(e) { console.warn('Supabase save failed:', e); }
+    catalogueEditVersion++;
+    await persistCatalogue();
+  } catch (error) {
+    showSaveFailure(error);
+    await showAlert("Save failed: " + error.message);
+    renderCommRequests();
+    return;
+  }
 
   renderCommRequests();
 }
@@ -2661,11 +2851,9 @@ async function copyPickedImageToMedia(file) {
 
 /* ===================== BOOTSTRAP ===================== */
 (async function bootstrap() {
-  document.addEventListener("DOMContentLoaded", () => {
-    initSupabase(); wire();
-  });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire, {once:true});
+  else wire();
   await initSupabase();
-  portalSession = loadPortalSession();
   refreshAuthUI();
   const ok = await loadCatalogueOnline();
   if (!ok) {
