@@ -177,6 +177,11 @@ function savePortalSession(s) {
 }
 function clearPortalSession() {
   portalSession = null;
+  secureRequests = [];
+  shipmentCart = [];
+  document.getElementById("commRequestsDlg")?.close();
+  const requestBody = document.getElementById("commReqBody");
+  if (requestBody) requestBody.replaceChildren();
   localStorage.removeItem(PORTAL_SESSION_KEY);
   refreshAuthUI();
 }
@@ -321,6 +326,7 @@ async function portalLogin(username, password) {
     await showAlert("Account non autorizzato. Contattare l'amministratore.");
     return;
   }
+  await loadCatalogueOnline();
   if (state) render();
 }
 
@@ -427,7 +433,9 @@ function updateCartUIForRole() {
   }
 }
 
+let samplingSubmissionInFlight = false;
 async function sendSamplingRequest() {
+  if (samplingSubmissionInFlight) return;
   if (!isCommerciale() || !supabaseClient) { await showAlert("Accesso commerciale o marketing richiesto."); return; }
   if (!shipmentCart.length) { await showAlert("Il carrello è vuoto."); return; }
 
@@ -448,7 +456,7 @@ async function sendSamplingRequest() {
   if (!reference) { await showAlert("Il campo Riferimento è obbligatorio."); document.getElementById('commReference')?.focus(); return; }
   if (!noAddress && !address) { await showAlert("Il campo Indirizzo è obbligatorio. Se non hai un indirizzo, spunta 'Non ho un indirizzo'."); document.getElementById('commAddress')?.focus(); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { await showAlert("Inserisci un indirizzo email valido."); document.getElementById('commEmail')?.focus(); return; }
-  if (!EMAILJS_CONFIGURED) { await showAlert("⚠ EmailJS non è configurato. Contatta l'amministratore."); return; }
+  // Email and PDF are optional side effects of a persisted request.
 
   const requestRecord = {
     name, email, reference, destination, address, notes, deliveryDate: delivDate,
@@ -458,6 +466,7 @@ async function sendSamplingRequest() {
   };
   const submitButton = document.getElementById('btnSendSamplingRequest');
   if (submitButton?.disabled) return;
+  samplingSubmissionInFlight = true;
   if (submitButton) submitButton.disabled = true;
   let saved;
   try {
@@ -466,15 +475,22 @@ async function sendSamplingRequest() {
     if (error || !data) throw error || new Error("Missing request number");
     saved = data;
   } catch (error) {
-    await showAlert("Richiesta non salvata: " + error.message);
+    samplingSubmissionInFlight = false;
+    if (submitButton) submitButton.disabled = false;
+    await showAlert("Salvataggio non confermato: " + error.message + ". Controlla lo storico prima di riprovare.");
     return;
-  } finally { if (submitButton) submitButton.disabled = false; }
+  }
   const requestNumber = saved.request_number;
-
+  const submittedItems = requestRecord.items;
+  shipmentCart = [];
+  const warnings = [];
+  let doc = null;
+  let pdfFileName = "";
+  try {
   // ---- Build PDF ----
   const jspdfNs = window.jspdf;
-  if (!jspdfNs?.jsPDF) { await showAlert("PDF library not loaded."); return; }
-  const doc = new jspdfNs.jsPDF();
+  if (!jspdfNs?.jsPDF) throw new Error("Libreria PDF non disponibile");
+  doc = new jspdfNs.jsPDF();
   let y = 18;
 
   doc.setFillColor(19, 25, 33);
@@ -516,7 +532,7 @@ async function sendSamplingRequest() {
   doc.text('#', 16, y + 3); doc.text('Prodotto', 24, y + 3); doc.text('Quantità', 145, y + 3); doc.text('Modalità', 170, y + 3);
   y += 10;
   doc.setFont(undefined, 'normal');
-  shipmentCart.forEach((item, i) => {
+  submittedItems.forEach((item, i) => {
     if (y > 275) { doc.addPage(); y = 16; }
     const bg = i % 2 === 0 ? [255, 255, 255] : [248, 250, 250];
     doc.setFillColor(...bg); doc.rect(14, y - 4, 182, 8, 'F');
@@ -527,11 +543,13 @@ async function sendSamplingRequest() {
     y += 8;
   });
 
-  const pdfFileName = `campionatura_N${requestNumber}_${name.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
-  const pdfBase64   = doc.output('datauristring').split(',')[1];
+  pdfFileName = `campionatura_N${requestNumber}_${name.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.pdf`;
+  doc.save(pdfFileName);
+  } catch(error) { warnings.push("PDF: " + error.message); }
+
 
   // ---- Testo email ----
-  const productList = shipmentCart.map((it, i) =>
+  const productList = submittedItems.map((it, i) =>
     `  ${i + 1}. ${it.productName} — ${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'unità'}`
   ).join('\n');
   const emailBody = [
@@ -554,11 +572,13 @@ async function sendSamplingRequest() {
   const origText = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Invio in corso…'; }
   try {
+    if (!EMAILJS_CONFIGURED) throw new Error('EmailJS non configurato');
     if (!window.emailjs) {
       await new Promise((resolve, reject) => {
         const s = document.createElement('script');
         s.src = 'https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js';
-        s.onload = resolve; s.onerror = reject;
+        const timer = setTimeout(()=>reject(new Error('Timeout caricamento servizio email')),15000);
+        s.onload = ()=>{clearTimeout(timer);resolve();}; s.onerror = ()=>{clearTimeout(timer);reject(new Error('Servizio email non disponibile'));};
         document.head.appendChild(s);
       });
     }
@@ -579,17 +599,14 @@ async function sendSamplingRequest() {
       date:           new Date().toLocaleDateString('it-IT'),
       message:        emailBody,
     });
-    // Scarica sempre il PDF come ricevuta
-    doc.save(pdfFileName);
-    await showAlert(`✅ Richiesta N°${requestNumber} inviata!\nIl PDF è stato scaricato come ricevuta.`);
   } catch(err) {
-    doc.save(pdfFileName);
-    await showAlert(`Richiesta N°${requestNumber} salvata. Notifica email non riuscita: ${err?.text || err?.message || String(err)}. Non inviare nuovamente la richiesta.`);
+    warnings.push("Email: " + (err?.text || err?.message || String(err)));
   } finally {
-    shipmentCart = [];
-    render();
+    samplingSubmissionInFlight = false;
     if (btn) { btn.disabled = false; btn.textContent = origText; }
+    render();
   }
+  await showAlert("Richiesta N°" + requestNumber + " registrata." + (warnings.length ? "\n" + warnings.join("\n") + "\nNon inviare nuovamente la richiesta." : "\nNotifica inviata e ricevuta PDF scaricata."));
 }
 
 async function clearCommCart() {
@@ -697,16 +714,18 @@ function wire() {
   if (btnLogin) {
     btnLogin.addEventListener("click", async () => {
       const username = (authUser?.value || "omaggi").trim();
-      const password = (authPass?.value || "").trim();
+      const password = authPass?.value || "";
       if (!password) { await showAlert("Inserisci la password"); return; }
       await portalLogin(username, password);
-      refreshAuthUI(); render();
+      if (authPass) authPass.value = "";
+      refreshAuthUI(); if (state) render();
     });
   }
   if (btnLogout) {
     btnLogout.addEventListener("click", async () => {
-      try { if (supabaseClient?.auth) await supabaseClient.auth.signOut(); } catch(e) { console.warn("Sign-out failed:", e); }
-      clearPortalSession(); refreshAuthUI(); render();
+      if (state?._dirty && isAdmin()) { await showAlert("Salva le modifiche prima di uscire."); return; }
+      try { if (supabaseClient?.auth) { const {error}=await supabaseClient.auth.signOut(); if(error)throw error; } } catch(e) { await showAlert("Logout non riuscito: "+e.message); return; }
+      clearPortalSession(); refreshAuthUI(); if (state) render();
     });
   }
   if (authPass) {
@@ -2249,7 +2268,7 @@ function renderCommRequests() {
 
     const tr = document.createElement('tr');
     tr.innerHTML = `
-      <td style="font-weight:700;color:var(--accent)">N°${r.requestNumber || '—'}</td>
+      <td style="font-weight:700;color:var(--accent)">N°${escapeHtml(String(r.requestNumber || '—'))}</td>
       <td style="white-space:nowrap">${date}</td>
       <td><b>${escapeHtml(r.name || '—')}</b></td>
       <td style="font-size:12px">${escapeHtml(r.email || '—')}</td>
@@ -2832,9 +2851,8 @@ async function copyPickedImageToMedia(file) {
 
 /* ===================== BOOTSTRAP ===================== */
 (async function bootstrap() {
-  document.addEventListener("DOMContentLoaded", () => {
-    wire();
-  });
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", wire, {once:true});
+  else wire();
   await initSupabase();
   refreshAuthUI();
   const ok = await loadCatalogueOnline();
