@@ -225,8 +225,8 @@ function refreshAuthUI() {
   }
 
   // Apply role class to body for CSS targeting
-  document.body.classList.remove('role-admin', 'role-commerciale', 'role-viewer');
-  if (portalSession?.role) document.body.classList.add('role-' + portalSession.role);
+  document.body.classList.remove('role-admin', 'role-commerciale', 'role-marketing', 'role-viewer');
+  if (portalSession?.role) document.body.classList.add('role-' + (isCommerciale() ? 'commerciale' : portalSession.role));
 
   // Show info banner for commerciale role
   const commBanner = document.getElementById('commInfoBanner');
@@ -983,7 +983,52 @@ function validateAndNormalize(obj) {
   }
 }
 
+function renderOperationalDashboard() {
+  let panel = document.getElementById('operationalDashboard');
+  if (!panel) {
+    panel = document.createElement('section');
+    panel.id = 'operationalDashboard';
+    panel.className = 'operational-dashboard';
+    document.querySelector('.layout')?.before(panel);
+  }
+  panel.hidden = !isAdmin() || !state;
+  if (panel.hidden) return;
+  const products = (state.products || []).filter(p => !p.discontinued);
+  const usable = p => normalizeLots(p.lots).filter(l => !l.ordered && l.qty > 0 && (l.expiry === '__unknown__' || l.expiry >= todayISO())).reduce((sum,l) => sum+l.qty,0);
+  const expiring = products.filter(p => normalizeLots(p.lots).some(l => !l.ordered && l.qty > 0 && l.expiry !== '__unknown__' && ['expired','expiring'].includes(lotStatus(l.expiry)))).length;
+  const metrics = [
+    ['Prodotti attivi',products.length,'__all__'],
+    ['Con disponibilità',products.filter(p=>usable(p)>0).length,'__in__'],
+    ['Senza stock utilizzabile',products.filter(p=>usable(p)===0).length,'__out__'],
+    ['In scadenza / scaduti',expiring,'__exp__'],
+    ['Spedizioni',(state.shipments || []).length,'shipments']
+  ];
+  panel.replaceChildren();
+  const heading = document.createElement('div');
+  heading.className = 'dashboard-heading';
+  heading.textContent = 'Dashboard operativa';
+  panel.append(heading);
+  const grid = document.createElement('div');
+  grid.className = 'dashboard-metrics';
+  panel.append(grid);
+  for (const [label,value,filter] of metrics) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.className = 'dashboard-metric';
+    const title = document.createElement('span'); title.textContent = label;
+    const number = document.createElement('strong'); number.textContent = String(value);
+    button.append(title,number);
+    button.addEventListener('click',()=> { if(filter==='shipments') openShipmentHistoryDlg(); else { ui.selectedCategoryId=filter; render(); } });
+    grid.append(button);
+  }
+  const requests = document.createElement('button');
+  requests.type='button'; requests.className='dashboard-metric';
+  const label = document.createElement('span'); label.textContent='Richieste commerciali';
+  const value = document.createElement('strong'); value.textContent='Apri';
+  requests.append(label,value); requests.addEventListener('click',openCommRequestsDlg); grid.append(requests);
+}
+
 function render() {
+  renderOperationalDashboard();
   renderCategories();
   renderFilterLine();
   renderProducts();
@@ -2093,7 +2138,7 @@ function renderCommRequests() {
     const date = r.createdAt ? new Date(r.createdAt).toLocaleDateString('it-IT') : '—';
     const products = (r.items || []).map(it => `${it.productName} ×${it.qty} ${it.unitMode === 'ct' ? 'CT' : 'u.'}`).join(', ');
     const isConfirmed = r.status === 'confirmed';
-    const statusBadge = isConfirmed
+    const statusBadge = r.status === 'cancelled' ? '<span>Annullata</span>' : isConfirmed
       ? `<span style="background:#d4edda;color:#155724;border:1px solid #c3e6cb;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700">✅ Confermata</span>`
       : `<span style="background:#fff3cd;color:#856404;border:1px solid #ffeeba;border-radius:4px;padding:2px 8px;font-size:11px;font-weight:700">⏳ In attesa</span>`;
 
@@ -2111,7 +2156,7 @@ function renderCommRequests() {
       <td>
         <div style="display:flex;gap:4px;flex-wrap:wrap">
           ${r.pdfBase64 ? `<button class="btn small primary" type="button" data-act="pdf-dl">📄 PDF</button>` : ''}
-          ${!r.secure && isAdmin() && !isConfirmed ? `<button class="btn small" style="background:linear-gradient(to bottom,#d4edda,#c3e6cb);border-color:#28a745;color:#155724" type="button" data-act="confirm">✅ Conferma</button>` : ''}
+          ${isAdmin() && r.status === 'pending' ? `<button class="btn small" style="background:linear-gradient(to bottom,#d4edda,#c3e6cb);border-color:#28a745;color:#155724" type="button" data-act="confirm">✅ Conferma</button>` : ''}
           <button class="btn small ghost" type="button" data-act="email">📧 Email</button>
           ${!r.secure && isAdmin() ? `<button class="btn small ghost danger" type="button" data-act="delete" title="Elimina richiesta">🗑</button>` : ""}
         </div>
@@ -2129,7 +2174,7 @@ function renderCommRequests() {
 
     // Confirm: scale stock
     if (!isConfirmed) {
-      tr.querySelector('[data-act="confirm"]')?.addEventListener('click', () => confirmCommRequest(r.id));
+      tr.querySelector('[data-act="confirm"]')?.addEventListener('click', () => r.secure ? confirmSecureRequest(r.id) : confirmCommRequest(r.id));
     }
 
     // Delete request
@@ -2156,6 +2201,25 @@ function renderCommRequests() {
     tbody.appendChild(tr);
   }
   if (countEl) countEl.textContent = `${rows.length} richiesta${rows.length === 1 ? '' : 'e'}`;
+}
+
+async function confirmSecureRequest(requestId) {
+  if (!isAdmin()) return;
+  const r = secureRequests.find(x => x.id === requestId);
+  if (!r || r.status !== 'pending') return;
+  if (state?._dirty) { await showAlert("Salva prima le modifiche al catalogo."); return; }
+  if (!await showConfirm("Confermare la richiesta N°" + r.requestNumber + "? Lo stock disponibile verrà scalato.")) return;
+  try {
+    await catalogueSaveQueue;
+    if (state?._dirty) throw new Error("Modifiche non salvate.");
+    const { error } = await supabaseClient.rpc('confirm_sampling_v2', {p_request_id: requestId});
+    if (error) throw error;
+  } catch (error) { await showAlert("Conferma non riuscita: " + error.message); return; }
+  const ok = await loadCatalogueOnline();
+  const dlg = document.getElementById('commRequestsDlg');
+  if (dlg?.open) dlg.close();
+  await openCommRequestsDlg();
+  await showAlert(ok ? "Richiesta confermata e stock aggiornato." : "Richiesta confermata. Ricaricare il catalogo prima di continuare.");
 }
 
 async function confirmCommRequest(requestId) {
